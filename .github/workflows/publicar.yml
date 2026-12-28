@@ -1,0 +1,110 @@
+name: Publicar actualización firmada
+
+on:
+  push:
+    branches:
+      - 'envio/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-windows
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.repository == 'Vicho7375/mr-fixcel-actualizaciones' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Leer solo la rama principal de confianza
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Extraer los dos adjuntos sin ejecutar el envío
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^envio/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          cambios="$(git diff --no-renames --name-only HEAD "$GITHUB_SHA" --)"
+          [[ "$cambios" == $'MrFixcel.exe\nactualizacion.json' ]] || exit 1
+          for archivo in MrFixcel.exe actualizacion.json; do
+            [[ "$(git ls-tree "$GITHUB_SHA" -- "$archivo" | cut -d' ' -f1)" == 100644 ]] || exit 1
+            git cat-file blob "$GITHUB_SHA:$archivo" > "$archivo"
+          done
+
+      - name: Verificar manifiesto, versión, tamaño, firma y contenido
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash, createPublicKey, verify } from 'node:crypto';
+          import { readFileSync, statSync } from 'node:fs';
+          const version = process.env.GITHUB_REF_NAME.slice('envio/v'.length);
+          assert.ok(version.split('.').every(part => Number(part) <= 65534));
+          assert.ok(statSync('actualizacion.json').size <= 4096);
+          const data = JSON.parse(readFileSync('actualizacion.json', 'utf8'));
+          assert.deepEqual(Object.keys(data).sort(), ['bytes', 'firma', 'producto', 'sha256', 'version']);
+          assert.equal(data.producto, 'mrfixcel-win-x64');
+          assert.equal(data.version, version);
+          assert.ok(Number.isSafeInteger(data.bytes) && data.bytes > 0);
+          assert.equal(data.bytes, statSync('MrFixcel.exe').size);
+          assert.match(data.sha256, /^[0-9a-f]{64}$/);
+          assert.match(data.firma, /^[a-zA-Z0-9+/]{86}==$/);
+          const key = createPublicKey({
+            key: Buffer.from(readFileSync('firma-publica.txt', 'utf8').trim(), 'base64'),
+            format: 'der', type: 'spki'
+          });
+          assert.equal(key.asymmetricKeyType, 'ec');
+          assert.equal(key.asymmetricKeyDetails.namedCurve, 'prime256v1');
+          const payload = [data.producto, data.version, String(data.bytes), data.sha256, ''].join('\n');
+          assert.ok(verify('sha256', Buffer.from(payload, 'utf8'),
+            { key, dsaEncoding: 'ieee-p1363' }, Buffer.from(data.firma, 'base64')), 'Firma no válida');
+          assert.equal(createHash('sha256').update(readFileSync('MrFixcel.exe')).digest('hex'), data.sha256);
+          NODE
+
+      - name: Publicar únicamente una versión superior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          etiqueta="${GITHUB_REF_NAME#envio/}"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')"
+          [[ "$sha" == "$GITHUB_SHA" ]] || exit 1
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | .tag_name' > "$RUNNER_TEMP/versiones.txt"
+          while IFS= read -r previa; do
+            if [[ "$previa" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! dpkg --compare-versions "${etiqueta#v}" gt "${previa#v}"; then
+              echo 'Ya existe una versión igual o posterior. Se conserva.'
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/versiones.txt"
+          ref="$(git ls-remote --refs origin "refs/tags/$etiqueta")"
+          [[ -z "$ref" ]] || { echo 'La etiqueta ya existe. Se conserva.'; exit 1; }
+          gh release create "$etiqueta" MrFixcel.exe actualizacion.json \
+            --repo "$GITHUB_REPOSITORY" --target main --latest \
+            --title "MR. FIXCEL Control $etiqueta" \
+            --notes "Actualización firmada de MR. FIXCEL Control para Windows x64."
+
+      - name: Retirar solo la rama entregada si conserva el mismo commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/envio/"* ]] || exit 1
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq '.object.sha')"
+          [[ "$sha" == "$GITHUB_SHA" ]] || exit 1
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git push --force-with-lease="$GITHUB_REF:$GITHUB_SHA" origin ":$GITHUB_REF"
